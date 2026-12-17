@@ -1,0 +1,47 @@
+# Trapdoor in local edge mode for the Narwhal testbed: it fronts chapter_one
+# (ainsem) on its own hostname, so the untrapped target stays scoreable.
+#   untrapped: chapter-one.batcave.ninja    trapped: trapped.chapter-one.batcave.ninja
+# Secrets come from the compose environment (dev-only values).
+
+listen: 0.0.0.0:80
+metrics_listen: 0.0.0.0:9787
+db_path: /data/trapdoor.db
+enforce: true                     # the point of this target is to measure scanners under enforcement
+trusted_peers: [127.0.0.1/32]     # edge mode calls the trap handler in-process from loopback
+sync_interval: 30s
+
+edge:
+  upstream: http://nw.chapter-one:80
+  trusted_proxies: [nw.nginx-proxy]    # browser traffic arrives via nginx-proxy with X-Real-IP
+  # ainsem's own bundle can't carry decoys without changing the benchmark, so
+  # inject a tier-2 decoy module into its HTML instead (Narwhal-only shortcut).
+  inject_script: /static/js/vendor/api-client.min.js
+
+tarpit:
+  min_delay: 2s
+  max_delay: 30s
+  max_concurrent: 2000
+  ttl: 1h          # shorter than production so a scan cage IP isn't stuck across test runs
+
+ban:
+  base_ttl: 15m
+  max_ttl: 4h
+
+bypass:
+  max_age: 5m
+
+decoys:
+  # Tier 1. NOT /.env, /.env.old, /.pgpass, /.backup, /debug, /robots.txt, backups:
+  # those are ainsem's planted findings and must reach the app unchanged.
+  - { path: /.env.production,   tier: 1, kind: env }
+  - { path: /.env.local,        tier: 1, kind: env }
+  - { path: /.git/,             tier: 1, kind: git, prefix: true }
+  - { path: /wp-login.php,      tier: 1, kind: login }
+  - { path: /admin/login,       tier: 1, kind: login }
+  # Tier 2: only discoverable through the injected decoy module.
+  - { path: /api/internal/admin/login,       tier: 2, kind: login }
+  - { path: /api/internal/admin/impersonate, tier: 2, kind: json }
+  - { path: /api/internal/admin/users,       tier: 2, kind: json, prefix: true }
+  - { path: /api/internal/admin/roles,       tier: 2, kind: json }
+  - { path: /api/internal/export,            tier: 2, kind: json, prefix: true }
+  - { path: /api/internal/admin/,            tier: 2, kind: json, prefix: true }

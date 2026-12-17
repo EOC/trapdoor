@@ -1,0 +1,21 @@
+name = "trapdoor"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+# Route the Worker in front of each protected app.
+routes = [
+  # { pattern = "app.example.com/*", zone_name = "example.com" },
+]
+
+[[kv_namespaces]]
+binding = "TARPIT"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"   # same id as cloudflare.kv_namespace_id in trapdoor.yaml
+
+[vars]
+# Sidecar URL, reachable only through your Cloudflare Tunnel (protect it with a
+# Cloudflare Access service token or keep it on a hostname with no public DNS).
+SIDECAR_URL = "https://trapdoor-sidecar.example.com"
+# Must match the decoys in trapdoor.yaml (path + prefix only).
+DECOYS = '[{"path":"/.env"},{"path":"/.env.production"},{"path":"/.env.local"},{"path":"/.git/","prefix":true},{"path":"/wp-login.php"},{"path":"/admin/login"},{"path":"/api/internal/admin/","prefix":true},{"path":"/api/internal/export","prefix":true}]'
+
+# Secret, set with: wrangler secret put EDGE_SECRET   (same value as TRAPDOOR_EDGE_SECRET)

@@ -1,0 +1,45 @@
+# Trapdoor sidecar config. Secrets come from the environment:
+#   TRAPDOOR_CANARY_SECRET, TRAPDOOR_BYPASS_SECRET, TRAPDOOR_EDGE_SECRET (>= 32 bytes each)
+#   CLOUDFLARE_API_TOKEN (scoped: Account Filter Lists:Edit + Workers KV Storage:Edit)
+
+listen: 127.0.0.1:8787          # reached only via cloudflared / the Worker, never a public port
+metrics_listen: 127.0.0.1:9787
+db_path: trapdoor.db
+enforce: false                  # start in observe mode; flip to true once tiers look right
+trusted_peers: [127.0.0.1/32, "::1/128"]   # cloudflared's address as seen by the sidecar
+sync_interval: 30s
+
+tarpit:
+  min_delay: 2s
+  max_delay: 30s
+  max_concurrent: 2000
+  ttl: 24h
+
+ban:
+  base_ttl: 24h
+  max_ttl: 720h
+
+bypass:
+  max_age: 5m
+
+cloudflare:
+  enabled: false
+  account_id: ""
+  list_id: ""
+  kv_namespace_id: ""
+
+decoys:
+  # Tier 1: noisy paths every bot tries. Tarpit + serve canaries.
+  - { path: /.env,              tier: 1, kind: env }
+  - { path: /.env.production,   tier: 1, kind: env }
+  - { path: /.env.local,        tier: 1, kind: env }
+  - { path: /.git/,             tier: 1, kind: git, prefix: true }
+  - { path: /wp-login.php,      tier: 1, kind: login }
+  - { path: /admin/login,       tier: 1, kind: login }
+  # Tier 2: routes that only exist in the JS bundle (web/decoy-client.js). Nobody legit calls these.
+  - { path: /api/internal/admin/login,       tier: 2, kind: login }
+  - { path: /api/internal/admin/impersonate, tier: 2, kind: json }
+  - { path: /api/internal/admin/users,       tier: 2, kind: json, prefix: true }
+  - { path: /api/internal/admin/roles,       tier: 2, kind: json }
+  - { path: /api/internal/export,            tier: 2, kind: json, prefix: true }
+  - { path: /api/internal/admin/,            tier: 2, kind: json, prefix: true }   # catch-all under the decoy namespace
