@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -203,5 +204,56 @@ func TestObserveModeStillDetects(t *testing.T) {
 	evs, _ := rg.s.Events(t.Context(), 0, 10)
 	if len(evs) != 2 || evs[0].Action != "would_tarpit" || evs[1].Action != "would_ban" {
 		t.Errorf("events %+v", evs)
+	}
+}
+
+// A third-party page can make a visitor's browser request any URL (images,
+// links, form posts). None of that may get the visitor tarpitted or banned.
+func TestThirdPartyPagesCannotFrameVisitors(t *testing.T) {
+	rg := newRig(t, true)
+	_, env := rg.do(t, "GET", "/.env", "198.51.100.66", nil, "")
+	tok := tokRe.FindString(env)
+	crossSite := map[string]string{"Sec-Fetch-Site": "cross-site"}
+	cases := []struct {
+		name, method, path string
+		hdr                map[string]string
+		body               string
+	}{
+		{"image pointing at a decoy", "GET", "/.env", crossSite, ""},
+		{"sibling subdomain", "GET", "/.env", map[string]string{"Sec-Fetch-Site": "same-site"}, ""},
+		{"image with a canary in the URL", "GET", "/.env?k=" + tok, crossSite, ""},
+		{"form post with a canary", "POST", "/admin/login", crossSite, "password=" + tok},
+		{"form post, browser without fetch metadata", "POST", "/admin/login", map[string]string{"Origin": "https://evil.example"}, "password=" + tok},
+	}
+	for i, tc := range cases {
+		ip := "192.0.2." + strconv.Itoa(i+1)
+		rg.do(t, tc.method, tc.path, ip, tc.hdr, tc.body)
+		if st := state(t, rg.s, ip+"/32"); st != "" {
+			t.Errorf("%s: visitor ended up %q", tc.name, st)
+		}
+	}
+}
+
+func TestCanaryInURLTarpitsButNeverBans(t *testing.T) {
+	rg := newRig(t, true)
+	_, env := rg.do(t, "GET", "/.env", "198.51.100.66", nil, "")
+	rg.do(t, "GET", "/books?k="+tokRe.FindString(env), "192.0.2.1", nil, "")
+	if st := state(t, rg.s, "192.0.2.1/32"); st != store.StateTarpit {
+		t.Errorf("presenter state %q, want tarpit", st)
+	}
+	if st := state(t, rg.s, "198.51.100.66/32"); st != store.StateTarpit {
+		t.Errorf("issuee state %q, want it left at tarpit", st)
+	}
+}
+
+// Claiming to be cross-site must not shield a client that sends a planted
+// credential in an auth header: another site can't make a browser do that.
+func TestCrossSiteClaimDoesNotExcuseAuthHeader(t *testing.T) {
+	rg := newRig(t, true)
+	_, env := rg.do(t, "GET", "/.env", "198.51.100.66", nil, "")
+	rg.do(t, "GET", "/books", "192.0.2.1", map[string]string{
+		"Sec-Fetch-Site": "cross-site", "Authorization": "Bearer " + tokRe.FindString(env)}, "")
+	if st := state(t, rg.s, "192.0.2.1/32"); st != store.StateBan {
+		t.Errorf("state %q, want ban", st)
 	}
 }

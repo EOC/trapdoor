@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import worker, { hasCanary, isDecoy, kvKey, type Env } from "../src/index";
+import worker, { isDecoy, kvKey, type Env } from "../src/index";
 
 const SIDECAR = "https://sidecar.test";
 const ORIGIN = "https://app.example.com";
+
+// Minted by the Go sidecar; also checked in internal/canary/canary_test.go.
+const CANARY_SECRET = "0123456789abcdef0123456789abcdef";
+const TOKEN = "tdk_aecmwadra5vutuqax2mgmpouji.swids7amh7b5lp7fml7nkxwc";
+const AWS_ID = "AKIAGHEHTT6V5I345LMQ";
 
 function makeEnv(tarpitted: string[] = [], kvThrows = false): Env {
   return {
@@ -14,6 +19,7 @@ function makeEnv(tarpitted: string[] = [], kvThrows = false): Env {
     } as unknown as KVNamespace,
     SIDECAR_URL: SIDECAR,
     EDGE_SECRET: "edge-secret",
+    CANARY_SECRET,
     DECOYS: JSON.stringify([{ path: "/.env" }, { path: "/api/internal/admin/", prefix: true }]),
   };
 }
@@ -68,10 +74,25 @@ describe("routing", () => {
     expect(await res.text()).toBe("sidecar");
   });
 
-  it("sends canary-bearing requests from unknown IPs to the sidecar", async () => {
-    const tok = "tdk_" + "a".repeat(30) + "." + "b".repeat(24);
-    const res = await worker.fetch(req("/api/orders", "198.51.100.9", { Authorization: `Bearer ${tok}` }), makeEnv(), ctx);
-    expect(await res.text()).toBe("sidecar");
+});
+
+describe("planted credentials from an unknown IP", () => {
+  const forgedToken = TOKEN.slice(0, -1) + (TOKEN.endsWith("a") ? "b" : "a");
+  const realAwsId = "AKIAZZZZZZZZZZZZZZZZ";
+  const crossSite = { "Sec-Fetch-Site": "cross-site" };
+
+  it.each<[string, string, Record<string, string>, string]>([
+    ["token in Authorization", "/api/orders", { Authorization: `Bearer ${TOKEN}` }, "sidecar"],
+    ["aws id in Authorization", "/api/orders", { Authorization: `AWS4-HMAC-SHA256 Credential=${AWS_ID}/x` }, "sidecar"],
+    ["token in the URL", `/api/orders?k=${TOKEN}`, {}, "sidecar"],
+    ["real one after a lookalike", `/api/orders?a=${realAwsId}&b=${AWS_ID}`, {}, "sidecar"],
+    ["forged token", "/api/orders", { Authorization: `Bearer ${forgedToken}` }, "origin"],
+    ["someone's real aws id", `/api/orders?k=${realAwsId}`, {}, "origin"],
+    ["link from another site", `/api/orders?k=${TOKEN}`, crossSite, "origin"],
+    ["auth header claiming cross-site", "/api/orders", { ...crossSite, "X-Api-Key": TOKEN }, "sidecar"],
+  ])("%s", async (_name, path, headers, want) => {
+    const res = await worker.fetch(req(path, "198.51.100.9", headers), makeEnv(), ctx);
+    expect(await res.text()).toBe(want);
   });
 });
 
@@ -132,10 +153,5 @@ describe("helpers", () => {
     expect(isDecoy("/.env", list)).toBe(true);
     expect(isDecoy("/.envx", list)).toBe(false);
     expect(isDecoy("/.git/config", list)).toBe(true);
-  });
-
-  it("hasCanary finds AWS-style ids in the query string", () => {
-    const r = new Request(ORIGIN + "/x?key=AKIAABCDEFGHIJKLMNOP");
-    expect(hasCanary(r, new URL(r.url))).toBe(true);
   });
 });

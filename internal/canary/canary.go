@@ -4,8 +4,8 @@
 //
 // tdk_<base32(ver|fam|addr|issued_unix|nonce)>.<base32(hmac[:15])>
 //
-// AWS-style pairs can't carry a payload in 16 chars, so those are random and
-// resolved through the store.
+// AWS-style pairs can't carry a payload in 16 chars. Their id is a nonce plus a
+// short MAC, so it is recognisable as ours; who it went to is in the store.
 package canary
 
 import (
@@ -26,6 +26,10 @@ const (
 	prefix  = "tdk_"
 	version = 1
 	macLen  = 15
+
+	awsPrefix   = "AKIA"
+	awsNonceLen = 5
+	awsMACLen   = 5
 )
 
 var (
@@ -117,13 +121,27 @@ func FindAWSKeyIDs(s string) []string { return dedupe(awsKeyRe.FindAllString(s, 
 // NewAWSPair mints a fake access key id / secret. The secret is derived from
 // the id so it needn't be stored; only id → issued key goes in the store.
 func NewAWSPair(secret []byte) (keyID, secretKey string, err error) {
-	raw := make([]byte, 10)
+	raw := make([]byte, awsNonceLen, awsNonceLen+awsMACLen)
 	if _, err := rand.Read(raw); err != nil {
 		return "", "", err
 	}
-	keyID = "AKIA" + b32.EncodeToString(raw)
+	keyID = awsPrefix + b32.EncodeToString(append(raw, awsMAC(secret, raw)...))
 	secretKey = base64.StdEncoding.EncodeToString(sum(secret, []byte("aws|"+keyID))[:30])
 	return keyID, secretKey, nil
+}
+
+// IsOurAWSKeyID reports whether id was minted with secret. The Worker does the
+// same check, since it has no store.
+func IsOurAWSKeyID(secret []byte, id string) bool {
+	raw, err := b32.DecodeString(strings.TrimPrefix(id, awsPrefix))
+	if err != nil || len(raw) != awsNonceLen+awsMACLen {
+		return false
+	}
+	return hmac.Equal(raw[awsNonceLen:], awsMAC(secret, raw[:awsNonceLen]))
+}
+
+func awsMAC(secret, nonce []byte) []byte {
+	return sum(secret, append([]byte("awsid|"), nonce...))[:awsMACLen]
 }
 
 func sum(secret, msg []byte) []byte {

@@ -5,6 +5,9 @@
 //	tier 1  noisy decoy path            -> tarpit
 //	tier 2  JS-bundle-only decoy route  -> tarpit
 //	tier 3  planted canary came back    -> ban presenter + every IP it was issued to
+//
+// A canary that may have come from a link counts as tier 2. Tiers 1 and 2 are
+// logged but not acted on when another site's page caused the request.
 package policy
 
 import (
@@ -34,6 +37,8 @@ type Input struct {
 	Tier         int
 	Bypass       bool
 	CanaryOwners []netip.Prefix // who each valid presented canary was issued to
+	WeakCanary   bool           // a canary was present, but only where a link could put it
+	ThirdParty   bool           // a browser says another site caused this request
 	Detail       map[string]any
 }
 
@@ -74,8 +79,15 @@ func New(s *store.Store, cfg Config, now func() time.Time, notify func()) *Polic
 func (p *Policy) Evaluate(ctx context.Context, in Input) (Decision, error) {
 	now := p.now()
 	tier := in.Tier
-	if len(in.CanaryOwners) > 0 {
+	switch {
+	case len(in.CanaryOwners) > 0:
 		tier = 3
+	case in.WeakCanary:
+		tier = max(tier, 2)
+	}
+	actOn := tier
+	if in.ThirdParty && tier < 3 {
+		actOn = 0
 	}
 	ev := store.Event{TS: now, CIDR: in.Key.String(), Host: in.Host, Path: in.Path, Tier: tier, Detail: detailJSON(in)}
 
@@ -90,7 +102,7 @@ func (p *Policy) Evaluate(ctx context.Context, in Input) (Decision, error) {
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return err
 		}
-		d = Decision{Action: p.decide(tier, off, now), Tier: tier, Enforced: p.cfg.Enforce}
+		d = Decision{Action: p.decide(actOn, off, now), Tier: tier, Enforced: p.cfg.Enforce}
 		ev.Action = string(d.Action)
 		if !p.cfg.Enforce {
 			if d.Action != Observe {
@@ -100,7 +112,7 @@ func (p *Policy) Evaluate(ctx context.Context, in Input) (Decision, error) {
 		}
 		switch d.Action {
 		case Tarpit:
-			if changed, err := p.tarpit(ctx, tx, in.Key, tier, off, now); err != nil {
+			if changed, err := p.tarpit(ctx, tx, in.Key, actOn, off, now); err != nil {
 				return err
 			} else if changed {
 				d.Changed = append(d.Changed, in.Key.String())
@@ -234,9 +246,6 @@ func newPoolID() string {
 }
 
 func detailJSON(in Input) string {
-	if len(in.Detail) == 0 && len(in.CanaryOwners) == 0 {
-		return "{}"
-	}
 	d := map[string]any{}
 	for k, v := range in.Detail {
 		d[k] = v
@@ -247,6 +256,12 @@ func detailJSON(in Input) string {
 			owners[i] = o.String()
 		}
 		d["canary_owners"] = owners
+	}
+	if in.WeakCanary {
+		d["weak_canary"] = true
+	}
+	if in.ThirdParty {
+		d["third_party"] = true
 	}
 	b, _ := json.Marshal(d)
 	return string(b)

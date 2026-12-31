@@ -18,11 +18,12 @@ client ──► Cloudflare WAF ──► trapdoor Worker ──┬──► you
 |---|---|---|
 | 1 | Noisy decoy path (`/.env`, `/.git/…`, `/wp-login.php`, `/admin/login`) | Tarpit the IP and serve canary credentials |
 | 2 | A route that exists only in your JS bundle (`/api/internal/admin/…`) | Tarpit the IP and record a tier-2 metric (alert on it) |
-| 3 | A planted canary credential comes back, from any IP | Ban the presenting IP **and** every IP the credential was issued to, as one pool |
+| 3 | A planted canary credential comes back in a credential header or request body, from any IP | Ban the presenting IP **and** every IP the credential was issued to, as one pool |
 
+- **Framing protection:** another site can make a visitor's browser request any URL, so that alone never punishes the visitor. Requests a browser marks as coming from another site (`Sec-Fetch-Site`, or a foreign `Origin`) are logged but don't trigger tiers 1 or 2. A canary in a URL only tarpits, never bans. A canary in `Authorization`, `X-Api-Key`, `X-Auth-Token` or `Cookie` always bans.
 - **Tarpit:** the Worker sends every request from the IP to the sidecar, real routes included. The sidecar answers with consistent fake data (seeded per client, with endless pagination and links to more decoys) after a jittered delay of 2–30 s. Concurrent held connections are capped at 2,000; over the cap, answers go out immediately.
 - **Ban:** IPv4 /32 or IPv6 /64. The first ban lasts 24h and each repeat doubles it, up to 30 days. Bans are pushed to a Cloudflare IP List, and a WAF rule drops them at the edge. Expiry is automatic.
-- **Canaries:** `tdk_…` tokens encode, under an HMAC, the IP they were issued to, so reuse from a new IP links the two addresses. AWS-style `AKIA…` pairs are random and resolved through the store.
+- **Canaries:** `tdk_…` tokens encode, under an HMAC, the IP they were issued to, so reuse from a new IP links the two addresses. AWS-style `AKIA…` ids carry a short HMAC, so real AWS keys are never mistaken for ours; who each was issued to is in the store.
 - **Bypass:** authorised scanners (atomic, contracted pentesters) send `X-Trapdoor-Auth`. Their hits are logged with `bypass=true` and never punished, so you can still measure how often atomic falls for the traps.
 - **Fail open:** if the sidecar or KV is down, real routes go straight to the app and decoys return 404. Existing bans keep working because they live in Cloudflare.
 - **Observe mode** (`enforce: false`): decoys and canaries are served and every detection is logged as `would_tarpit` or `would_ban`, but nothing is enforced. Start here.
@@ -65,6 +66,7 @@ cd worker
 npm install
 # edit wrangler.toml: routes, KV id, SIDECAR_URL, DECOYS (must match trapdoor.yaml)
 npx wrangler secret put EDGE_SECRET              # same value as TRAPDOOR_EDGE_SECRET
+npx wrangler secret put CANARY_SECRET            # same value as TRAPDOOR_CANARY_SECRET
 npx wrangler deploy
 ```
 
@@ -130,6 +132,7 @@ docker exec nw.trapdoor /usr/local/bin/trapdoor bans clear  -config /etc/trapdoo
 
 ## Known limits
 
+- **Framing protection has gaps:** a link clicked in an email or chat app looks the same as a typed URL, and browsers send `Sec-Fetch-Site` only over HTTPS (Safari from 16.4). In those cases a visitor lured to a decoy URL can still be tarpitted, though not banned. In the other direction, a scanner that sends `Sec-Fetch-Site: cross-site` avoids the tarpit until it uses a planted credential in a header.
 - **Propagation lag:** KV takes up to about 60s to propagate, so a newly tarpitted IP may get real responses for up to a minute. The ban list propagates in seconds.
 - **Edge canary scan covers the URL and auth headers only:** the Worker checks `Authorization`, `X-Api-Key`, `X-Auth-Token`, `Cookie` and the query string. A canary sent only in a POST body, to a real route, from a new IP, isn't caught. The sidecar scans bodies, but only for traffic routed to it.
 - **Shared IPs:** carrier-grade NAT, offices and VPNs. Escalating TTLs and the tier split limit the damage. Watch `trapdoor bans list` for anything that looks like a real customer.

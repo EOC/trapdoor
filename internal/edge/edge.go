@@ -26,14 +26,13 @@ import (
 	"sync"
 	"time"
 
-	"github.com/example/trapdoor/internal/canary"
 	"github.com/example/trapdoor/internal/clientip"
 	"github.com/example/trapdoor/internal/config"
+	"github.com/example/trapdoor/internal/detect"
 	"github.com/example/trapdoor/internal/store"
 )
 
 const (
-	maxBodyScan   = 64 << 10
 	maxInjectBody = 5 << 20
 	trustRefresh  = 30 * time.Second
 )
@@ -132,26 +131,11 @@ func (p *Proxy) toTrap(w http.ResponseWriter, r *http.Request, ip netip.Addr) {
 	p.trap.ServeHTTP(w, r2)
 }
 
-// hasCanary scans URL, headers and a bounded body, unlike the Worker, which
-// can't cheaply read bodies. The body is restored for the next hop.
+// hasCanary reports whether the request carries a credential we planted. A
+// link from another site doesn't count: that visitor should get the app.
 func (p *Proxy) hasCanary(r *http.Request) bool {
-	var buf bytes.Buffer
-	buf.WriteString(r.URL.RawQuery)
-	for _, vs := range r.Header {
-		for _, v := range vs {
-			buf.WriteByte('\n')
-			buf.WriteString(v)
-		}
-	}
-	if r.Body != nil && r.ContentLength <= maxBodyScan {
-		body, _ := io.ReadAll(io.LimitReader(r.Body, maxBodyScan))
-		r.Body.Close()
-		r.Body = io.NopCloser(bytes.NewReader(body))
-		buf.WriteByte('\n')
-		buf.Write(body)
-	}
-	s := buf.String()
-	return len(canary.FindTokens(s)) > 0 || len(canary.FindAWSKeyIDs(s)) > 0
+	found := detect.Find(r, r.Host, p.cfg.CanarySecret, p.store.GetCanary)
+	return len(found.Strong) > 0 || (len(found.Weak) > 0 && !detect.ThirdParty(r, r.Host))
 }
 
 func (p *Proxy) clientIP(r *http.Request) (netip.Addr, error) {

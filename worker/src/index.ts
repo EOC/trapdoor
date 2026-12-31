@@ -2,7 +2,7 @@
 // the trapdoor sidecar:
 //
 //   decoy path                      -> sidecar (404 if the sidecar is down)
-//   canary-looking credential       -> sidecar (app if the sidecar is down)
+//   credential we planted           -> sidecar (app if the sidecar is down)
 //   client IP in KV tarpit list     -> sidecar (app if the sidecar is down)
 //   everything else                 -> app
 //
@@ -13,6 +13,7 @@ export interface Env {
   TARPIT: KVNamespace;
   SIDECAR_URL: string;
   EDGE_SECRET: string;
+  CANARY_SECRET: string; // same value as TRAPDOOR_CANARY_SECRET
   DECOYS: string; // JSON: [{ "path": "/.env", "prefix"?: true }]
   SIDECAR_TIMEOUT_MS?: string;
 }
@@ -23,8 +24,10 @@ interface Decoy {
 }
 
 // Must stay in step with internal/canary (tdk_ tokens, AKIA key ids).
-const CANARY_RE = /tdk_[a-z2-7]{16,40}\.[a-z2-7]{24}|AKIA[A-Z2-7]{16}/;
-const SCANNED_HEADERS = ["authorization", "x-api-key", "cookie", "x-auth-token"];
+const CANARY_RE = /tdk_[a-z2-7]{16,40}\.[a-z2-7]{24}|AKIA[A-Z2-7]{16}/g;
+// Another site can't make a visitor's browser send these. Keep in step with
+// credentialHeaders in internal/detect.
+const CREDENTIAL_HEADERS = ["authorization", "x-api-key", "x-auth-token", "cookie"];
 
 let decoyCache: { raw: string; decoys: Decoy[] } | undefined;
 
@@ -39,9 +42,61 @@ export function isDecoy(path: string, list: Decoy[]): boolean {
   return list.some((d) => (d.prefix ? path.startsWith(d.path) : path === d.path));
 }
 
-export function hasCanary(req: Request, url: URL): boolean {
-  if (CANARY_RE.test(url.search)) return true;
-  return SCANNED_HEADERS.some((h) => CANARY_RE.test(req.headers.get(h) ?? ""));
+async function hasCanary(req: Request, url: URL, secret: string): Promise<boolean> {
+  let text = CREDENTIAL_HEADERS.map((h) => req.headers.get(h) ?? "").join("\n");
+  if (!isThirdParty(req, url)) text += "\n" + url.search;
+  const candidates = text.match(CANARY_RE);
+  if (!candidates) return false;
+  try {
+    const key = await crypto.subtle.importKey(
+      "raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+    );
+    for (const c of candidates) if (await isOurs(c, key)) return true;
+  } catch (err) {
+    console.error("trapdoor: canary check failed, is CANARY_SECRET set?", err);
+  }
+  return false; // fail open: lookalikes and real AWS keys belong to the app
+}
+
+// Mirrors detect.ThirdParty in Go.
+function isThirdParty(req: Request, url: URL): boolean {
+  const site = req.headers.get("Sec-Fetch-Site");
+  if (site) return site === "cross-site" || site === "same-site";
+  const origin = req.headers.get("Origin");
+  return origin !== null && origin !== url.origin;
+}
+
+// Mirrors canary.Decode and canary.IsOurAWSKeyID in Go.
+async function isOurs(credential: string, key: CryptoKey): Promise<boolean> {
+  if (credential.startsWith("AKIA")) {
+    const raw = base32(credential.slice(4));
+    const signed = new Uint8Array([...new TextEncoder().encode("awsid|"), ...raw.slice(0, 5)]);
+    return macMatches(key, signed, raw.slice(5));
+  }
+  const [payload, mac] = credential.slice(4).split(".");
+  return macMatches(key, base32(payload), base32(mac));
+}
+
+async function macMatches(key: CryptoKey, message: Uint8Array, mac: Uint8Array): Promise<boolean> {
+  const full = new Uint8Array(await crypto.subtle.sign("HMAC", key, message));
+  let diff = 0;
+  mac.forEach((b, i) => (diff |= b ^ full[i]));
+  return diff === 0;
+}
+
+function base32(s: string): Uint8Array {
+  const out: number[] = [];
+  let bits = 0;
+  let value = 0;
+  for (const ch of s.toUpperCase()) {
+    value = ((value << 5) | "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567".indexOf(ch)) & 0xfff;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((value >> bits) & 0xff);
+    }
+  }
+  return new Uint8Array(out);
 }
 
 // kvKey must produce exactly what internal/clientip.KVKey produces in Go:
@@ -123,7 +178,7 @@ export default {
     const url = new URL(req.url);
     const clientIP = req.headers.get("CF-Connecting-IP") ?? "";
     const decoy = isDecoy(url.pathname, decoys(env));
-    const canary = !decoy && hasCanary(req, url);
+    const canary = !decoy && (await hasCanary(req, url, env.CANARY_SECRET));
     const tarpitted = !decoy && !canary && (await isTarpitted(env, kvKey(clientIP)));
 
     if (!decoy && !canary && !tarpitted) return fetch(req);

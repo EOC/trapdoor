@@ -6,15 +6,28 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/example/trapdoor/internal/canary"
 	"github.com/example/trapdoor/internal/clientip"
 	"github.com/example/trapdoor/internal/config"
 	"github.com/example/trapdoor/internal/store"
 )
+
+var canarySecret = []byte(strings.Repeat("c", 32))
+
+func issuedToken(t *testing.T) string {
+	t.Helper()
+	tok, _, err := canary.Issue(canarySecret, netip.MustParsePrefix("198.51.100.7/32"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
 
 type rig struct {
 	edge     *httptest.Server
@@ -46,8 +59,9 @@ func newRig(t *testing.T, inject string) *rig {
 	rg.s = s
 
 	cfg := &config.Config{
-		Decoys:     []config.Decoy{{Path: "/.git/", Prefix: true, Tier: 1, Kind: config.KindGit}},
-		EdgeSecret: []byte(strings.Repeat("e", 32)),
+		Decoys:       []config.Decoy{{Path: "/.git/", Prefix: true, Tier: 1, Kind: config.KindGit}},
+		EdgeSecret:   []byte(strings.Repeat("e", 32)),
+		CanarySecret: canarySecret,
 	}
 	cfg.Edge.Upstream = up.URL
 	cfg.Edge.TrustedProxies = []string{"127.0.0.1/32"}
@@ -95,7 +109,7 @@ func (rg *rig) setState(t *testing.T, cidr string, st store.State) {
 
 func TestRouting(t *testing.T) {
 	rg := newRig(t, "")
-	tok := "tdk_" + strings.Repeat("a", 30) + "." + strings.Repeat("b", 24)
+	tok := issuedToken(t)
 
 	if _, body := rg.get(t, "GET", "/books", "203.0.113.1", nil, ""); body != "upstream:" {
 		t.Errorf("clean request: %q", body)
@@ -159,5 +173,56 @@ func TestInjectScript(t *testing.T) {
 	}
 	if _, body := rg.get(t, "GET", "/books", "203.0.113.1", nil, ""); strings.Contains(body, "<script") {
 		t.Errorf("injected into non-HTML: %s", body)
+	}
+}
+
+func TestLargeBodiesReachUpstreamIntact(t *testing.T) {
+	const size = 200_000
+	for name, chunked := range map[string]bool{"content-length": false, "chunked": true} {
+		t.Run(name, func(t *testing.T) {
+			rg := newRig(t, "")
+			var body io.Reader = strings.NewReader(strings.Repeat("x", size))
+			if chunked {
+				body = io.MultiReader(body) // hides the length from net/http
+			}
+			req, _ := http.NewRequest("POST", rg.edge.URL+"/upload", body)
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			got, _ := io.ReadAll(res.Body)
+			if n := len(got) - len("upstream:"); n != size {
+				t.Errorf("upstream received %d bytes, want %d", n, size)
+			}
+		})
+	}
+}
+
+func TestOnlyIssuedCredentialsAreTrapped(t *testing.T) {
+	rg := newRig(t, "")
+	issued := "AKIAABCDEFGHIJKLMNOP"
+	if err := rg.s.PutCanary(t.Context(), store.Canary{ID: issued, IssuedTo: "198.51.100.7/32", IssuedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	forged := "tdk_" + strings.Repeat("a", 30) + "." + strings.Repeat("b", 24)
+	cases := map[string]struct{ cred, want string }{
+		"issued aws key":         {issued, "trap"},
+		"issued token":           {issuedToken(t), "trap"},
+		"someone's real aws key": {"AKIAZZZZZZZZZZZZZZZZ", "upstream:"},
+		"forged token":           {forged, "upstream:"},
+	}
+	for name, tc := range cases {
+		if _, got := rg.get(t, "GET", "/books", "203.0.113.20", map[string]string{"X-Api-Key": tc.cred}, ""); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
+		}
+	}
+}
+
+func TestCrossSiteLinkWithCanaryReachesTheApp(t *testing.T) {
+	rg := newRig(t, "")
+	_, got := rg.get(t, "GET", "/books?ref="+issuedToken(t), "203.0.113.21", map[string]string{"Sec-Fetch-Site": "cross-site"}, "")
+	if got != "upstream:" {
+		t.Errorf("visitor following another site's link got %q", got)
 	}
 }

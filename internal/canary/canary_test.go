@@ -69,3 +69,35 @@ func TestAWSPair(t *testing.T) {
 		t.Fatalf("FindAWSKeyIDs = %v", got)
 	}
 }
+
+// The Worker has no store, so it must recognise our AWS-style ids by
+// themselves and leave everyone else's real ones alone.
+func TestAWSKeyIDVerifiesWithoutStore(t *testing.T) {
+	id, _, err := NewAWSPair(secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsOurAWSKeyID(secret, id) {
+		t.Errorf("%s not recognised", id)
+	}
+	if IsOurAWSKeyID([]byte("another-secret-another-secret-xx"), id) {
+		t.Error("recognised with wrong secret")
+	}
+	for _, other := range []string{"AKIAABCDEFGHIJKLMNOP", "AKIA", "", "AKIA0000000000000000"} {
+		if IsOurAWSKeyID(secret, other) {
+			t.Errorf("claimed foreign key %q", other)
+		}
+	}
+}
+
+// The same credentials are checked in worker/test/index.test.ts: if this
+// format changes, the Worker stops recognising canaries.
+func TestFormatSharedWithWorker(t *testing.T) {
+	info, err := Decode(secret, "tdk_aecmwadra5vutuqax2mgmpouji.swids7amh7b5lp7fml7nkxwc")
+	if err != nil || info.Key.String() != "203.0.113.7/32" {
+		t.Errorf("token: %+v, %v", info, err)
+	}
+	if !IsOurAWSKeyID(secret, "AKIAGHEHTT6V5I345LMQ") {
+		t.Error("aws key id not recognised")
+	}
+}

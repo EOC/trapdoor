@@ -4,7 +4,6 @@
 package decoy
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -22,13 +21,12 @@ import (
 	"github.com/example/trapdoor/internal/canary"
 	"github.com/example/trapdoor/internal/clientip"
 	"github.com/example/trapdoor/internal/config"
+	"github.com/example/trapdoor/internal/detect"
 	"github.com/example/trapdoor/internal/metrics"
 	"github.com/example/trapdoor/internal/policy"
 	"github.com/example/trapdoor/internal/store"
 	"github.com/example/trapdoor/internal/tarpit"
 )
-
-const maxBodyScan = 64 << 10
 
 type Handler struct {
 	Cfg    *config.Config
@@ -54,9 +52,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	bypassed := bypass.Verify(h.Cfg.BypassSecret, r.Header.Get(bypass.Header), host, now, h.Cfg.Bypass.MaxAge)
 	dec, isDecoy := h.Cfg.MatchDecoy(r.URL.Path)
 
+	found := detect.Find(r, host, h.Cfg.CanarySecret, h.Store.GetCanary)
 	in := policy.Input{
 		Key: key, Host: host, Path: r.URL.Path, Bypass: bypassed,
-		CanaryOwners: h.presentedCanaries(r),
+		CanaryOwners: found.Strong,
+		WeakCanary:   len(found.Weak) > 0,
+		ThirdParty:   detect.ThirdParty(r, host),
 		Detail:       map[string]any{"method": r.Method, "ua": r.UserAgent()},
 	}
 	if isDecoy {
@@ -100,46 +101,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case config.KindJSON:
 		h.serveJSON(w, r, key)
 	}
-}
-
-// presentedCanaries scans the query, headers and (bounded) body for planted
-// credentials and returns who each valid one was issued to.
-func (h *Handler) presentedCanaries(r *http.Request) []netip.Prefix {
-	var buf bytes.Buffer
-	buf.WriteString(r.URL.RawQuery)
-	buf.WriteByte('\n')
-	for k, vs := range r.Header {
-		if strings.HasPrefix(k, "X-Trapdoor-") {
-			continue
-		}
-		for _, v := range vs {
-			buf.WriteString(v)
-			buf.WriteByte('\n')
-		}
-	}
-	if r.Body != nil {
-		body, _ := io.ReadAll(io.LimitReader(r.Body, maxBodyScan))
-		buf.Write(body)
-		r.Body = io.NopCloser(bytes.NewReader(body))
-	}
-	text := buf.String()
-
-	var owners []netip.Prefix
-	for _, tok := range canary.FindTokens(text) {
-		if info, err := canary.Decode(h.Cfg.CanarySecret, tok); err == nil {
-			owners = append(owners, info.Key)
-		}
-	}
-	for _, id := range canary.FindAWSKeyIDs(text) {
-		c, err := h.Store.GetCanary(r.Context(), id)
-		if err != nil {
-			continue
-		}
-		if p, err := netip.ParsePrefix(c.IssuedTo); err == nil {
-			owners = append(owners, p)
-		}
-	}
-	return owners
 }
 
 func (h *Handler) issueToken(r *http.Request, key netip.Prefix) string {

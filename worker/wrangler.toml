@@ -18,4 +18,6 @@ SIDECAR_URL = "https://trapdoor-sidecar.example.com"
 # Must match the decoys in trapdoor.yaml (path + prefix only).
 DECOYS = '[{"path":"/.env"},{"path":"/.env.production"},{"path":"/.env.local"},{"path":"/.git/","prefix":true},{"path":"/wp-login.php"},{"path":"/admin/login"},{"path":"/api/internal/admin/","prefix":true},{"path":"/api/internal/export","prefix":true}]'
 
-# Secret, set with: wrangler secret put EDGE_SECRET   (same value as TRAPDOOR_EDGE_SECRET)
+# Secrets, set with `wrangler secret put <name>`:
+#   EDGE_SECRET     same value as TRAPDOOR_EDGE_SECRET
+#   CANARY_SECRET   same value as TRAPDOOR_CANARY_SECRET
